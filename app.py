@@ -653,16 +653,47 @@ def app():
             name=st.text_input('Your name',max_chars=60,key=f'entry_name_{generation}')
             picks=[]
             used=set()
-            parlay_cols = None
-            for i,pos in enumerate(POSITIONS):
-                if i==1: parlay_cols=st.columns(3)
-                target=parlay_cols[i-1] if 1<=i<=3 else st.container()
-                with target:
+            # Use one row per wager, with extra room for the full matchup and line.
+            # Dropdown menus render outside the columns, so allow long option labels
+            # to wrap instead of being cut off.
+            st.markdown(
+                '''<style>
+                [role="listbox"] [role="option"],
+                [role="listbox"] [role="option"] * {
+                    white-space: normal !important;
+                    overflow-wrap: anywhere !important;
+                    text-overflow: clip !important;
+                }
+                [role="listbox"] [role="option"] {
+                    height: auto !important;
+                    min-height: 42px;
+                }
+                @media (max-width: 1000px) {
+                    .st-key-xmas_pick_rows [data-testid="stHorizontalBlock"] {
+                        flex-wrap: wrap !important;
+                    }
+                    .st-key-xmas_pick_rows [data-testid="stColumn"] {
+                        flex: 1 1 100% !important;
+                        width: 100% !important;
+                        min-width: 0 !important;
+                    }
+                }
+                </style>''',
+                unsafe_allow_html=True,
+            )
+            with st.container(key="xmas_pick_rows"):
+                for i,pos in enumerate(POSITIONS):
                     st.markdown(f'**{pos}**')
+                    wager_col, pick_col = st.columns([4, 1.5], gap="small")
                     allowed=['']+[key for key in eligible if key not in used]
-                    mk=st.selectbox('Wager',allowed,format_func=lambda x:ms[x]['label'] if x else '— Blank —',key=f'm_{generation}_{i}')
+                    with wager_col:
+                        mk=st.selectbox('Wager',allowed,format_func=lambda x:ms[x]['label'] if x else '— Blank —',key=f'm_{generation}_{i}')
+                        # Show the complete selected line even in a narrow window.
+                        if mk:
+                            st.caption(ms[mk]['label'])
                     if mk:used.add(mk)
-                    side=st.selectbox('Pick',['']+ms[mk]['sides'] if mk else [''],key=f's_{generation}_{i}')
+                    with pick_col:
+                        side=st.selectbox('Pick',['']+ms[mk]['sides'] if mk else [''],key=f's_{generation}_{i}')
                     picks.append({'market':mk,'side':side})
             tb=st.number_input(f'Tiebreak: combined final score of the last Christmas Day game ({next(g for g in gs if g["slot"]==3)["away"]} @ {next(g for g in gs if g["slot"]==3)["home"]})',min_value=0,max_value=200,value=45,step=1,key=f'entry_tiebreak_{generation}')
             if st.button('Submit my picks',type='primary'):
