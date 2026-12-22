@@ -459,6 +459,110 @@ def entry_can_be_deleted(db, entry):
     return all(p['market'].split(':')[0] in current and not started(current[p['market'].split(':')[0]]) for p in entry['picks'])
 
 
+def corrections_allowed(db):
+    # No correction is permitted once any picks can be publicly revealed.
+    gs=games(db)
+    return (
+        is_open(db)
+        and datetime.now(TZ)<EARLY_DEADLINE
+        and len(gs)==4
+        and all(g['espn_id'] and not started(g) for g in gs)
+        and len(markets(gs))==8
+    )
+
+
+def line_corrections(db):
+    value=setting(db,'line_corrections')
+    return json.loads(value) if value else []
+
+
+def correct_locked_line(db, market_key, displayed_old, new_line, reason):
+    import math
+    if not reason.strip():
+        raise ValueError('Enter a reason for the correction.')
+    if not math.isfinite(float(new_line)):
+        raise ValueError('Enter a finite numeric line.')
+    if market_key not in {f'{slot}:{kind}' for slot in EXPECTED for kind in MARKETS}:
+        raise ValueError('Choose one valid betting market.')
+    slot,kind=market_key.split(':')
+    col='spread_home' if kind=='spread' else 'total_line'
+    new_line=float(new_line)
+    if kind=='total' and new_line<=0:
+        raise ValueError('Over/under must be positive.')
+    # Keep the lock ON: update the single selected line and its public
+    # correction record together, without changing entries or revealing picks.
+    with (db.conn.transaction() if db.pg else db.conn):
+        cur=db.conn.cursor()
+        try:
+            if db.pg:
+                cur.execute('LOCK TABLE settings, games IN SHARE ROW EXCLUSIVE MODE')
+            else:
+                cur.execute('BEGIN IMMEDIATE')
+            if not corrections_allowed(db):
+                raise ValueError('Corrections close before the first kickoff or publication of picks.')
+            market=markets(games(db)).get(market_key)
+            if market is None or float(market['line'])!=float(displayed_old):
+                raise ValueError('The displayed line changed. Refresh and try again.')
+            old=float(market['line'])
+            if new_line==old:
+                raise ValueError('The new line must differ from the current line.')
+            g=market['game']
+            log=line_corrections(db)
+            log.append({'market':market_key,'matchup':f"{g['away']} @ {g['home']}",
+                        'label':f"{g['home']} spread" if kind=='spread' else 'Over/under',
+                        'old':old,'new':new_line,'reason':reason.strip(),
+                        'at':datetime.now(TZ).isoformat(timespec='seconds')})
+            q=f'UPDATE games SET {col}=? WHERE slot=?'
+            cur.execute(q.replace('?', '%s') if db.pg else q,(new_line,int(slot)))
+            q="INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value"
+            cur.execute(q.replace('?', '%s') if db.pg else q,('line_corrections',json.dumps(log)))
+        finally:
+            cur.close()
+
+
+def render_line_correction_notices(db):
+    for event in reversed(line_corrections(db)):
+        fmt='+g' if event['market'].endswith(':spread') else 'g'
+        stamp=datetime.fromisoformat(event['at']).astimezone(TZ).strftime('%b %d, %I:%M %p Pacific')
+        st.warning(
+            f"**Betting line correction — {event['matchup']}**  \n"
+            f"{event['label']}: {format(event['old'],fmt)} → {format(event['new'],fmt)}. "
+            f"{event['reason']} ({stamp}). Existing picks use the corrected line. "
+            "If you submitted before the correction and want to change your entry, "
+            "contact the administrator for removal and resubmission before your deadline."
+        )
+
+
+def render_line_correction_admin(db, ms):
+    if st.session_state.get('line_correction_notice'):
+        st.success(st.session_state.pop('line_correction_notice'))
+    with st.expander('Correct a locked betting line (administrator only)',expanded=False):
+        st.caption('For genuine data-entry mistakes only. Existing entries remain intact, their picks will be scored with the corrected line, and the correction is posted for every participant to see. No picks are revealed.')
+        if not corrections_allowed(db):
+            st.info('Corrections are only available before the first game starts, before picks are published, and while submissions are open.')
+            return
+        market_key=st.selectbox('Which betting line needs correction?',list(ms),format_func=lambda k:ms[k]['label'],key='correction_market')
+        market=ms[market_key]
+        old=float(market['line'])
+        is_spread=market['kind']=='spread'
+        label=f"Correct {market['game']['home']} point spread (negative if favored)" if is_spread else 'Correct over/under total'
+        with st.form(f'correct_locked_{market_key}_{old}'):
+            st.caption(f"Current locked line: {old:+g}" if is_spread else f"Current locked total: {old:g}")
+            new=st.number_input(label,value=old,step=0.1,format='%.2f')
+            reason=st.text_input('Reason for correction',value='Correcting a data-entry mistake',max_chars=240)
+            confirmed=st.checkbox('I confirm this is a data-entry correction and will notify all existing participants and offer them the chance to resubmit.')
+            if st.form_submit_button('Save corrected line (keep all lines locked)'):
+                if not confirmed:
+                    st.error('Please confirm before saving.')
+                else:
+                    try:
+                        correct_locked_line(db,market_key,old,new,reason)
+                        st.session_state['line_correction_notice']='Line corrected and locked. Existing entries and comments were retained. Notify everyone who already submitted.'
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f'Correction not saved: {exc}')
+
+
 def restore_backup(db,b):
     if b.get('version')!=2 or b.get('pool')!=POOL_ID:raise ValueError('Only a 2026 Xmas competition backup can be restored here. Use Chat History to import Thanksgiving comments.')
     settings={r['key']:r['value'] for r in b['settings']}
@@ -618,6 +722,7 @@ def app():
             if photo.is_file():
                 col.image(str(photo), use_container_width=True)
     st.warning('RULES: Submit all five picks and your tiebreaker together. If any pick includes the Christmas Eve game, your entire entry must be submitted before Thursday, December 24 at 5:15 PM Pacific. Otherwise, submit by the posted Christmas Day deadline (no later than Friday, December 25 at 9 AM Pacific). Submitted picks cannot be edited directly. Contact the administrator for removal and resubmission before your applicable deadline. Only Christmas Eve picks are revealed at Christmas Eve kickoff; Christmas Day picks remain hidden until publication.')
+    render_line_correction_notices(db)
     admin_password=secret('ADMIN_PASSWORD')
     with st.sidebar:
         st.header('Administration')
@@ -635,6 +740,14 @@ def app():
         # Rotate widget identities after a successful save to force fresh frontend values.
         if st.session_state.pop('entry_reset_pending', False):
             st.session_state['entry_form_generation'] = st.session_state.get('entry_form_generation', 0) + 1
+        # Reset a form that was opened before a line correction, so the user
+        # must review the corrected lines rather than submit stale selections.
+        revision=setting(db,'line_corrections')
+        previous_revision=st.session_state.get('entry_line_revision',revision)
+        if previous_revision!=revision:
+            st.session_state['entry_form_generation']=st.session_state.get('entry_form_generation',0)+1
+            st.warning('A line was corrected while this page was open. Please review the new lines and enter your picks again.')
+        st.session_state['entry_line_revision']=revision
         generation = st.session_state.get('entry_form_generation', 0)
         confirmation = st.session_state.pop('entry_confirmation', None)
         st.subheader('Submit your five picks')
@@ -705,6 +818,7 @@ def app():
                 elif any(p['market'].startswith('4:') for p in picks) and started(next(g for g in games(db) if g['slot']==4)):st.error('Christmas Eve deadline passed. Your entire entry must use Christmas Day markets only.')
                 elif any(p['market'] not in available_markets(games(db)) or p['side'] not in ms[p['market']]['sides'] for p in picks):st.error('A selected market has closed. Choose only upcoming games.')
                 elif not is_open(db):st.error('Submissions are closed.')
+                elif setting(db,'line_corrections')!=revision:st.warning('A betting line changed. Please review the updated board.');st.rerun()
                 else:
                     db.execute('INSERT INTO entries(name,picks,tiebreak,created_at) VALUES(?,?,?,?)',(clean,json.dumps(picks),int(tb),datetime.now(timezone.utc).isoformat()))
                     st.session_state['entry_confirmation'] = f'Picks saved for {clean}. Good luck!'
@@ -812,7 +926,7 @@ def app():
                     else:
                         set_setting(db,'deadline',deadline);set_setting(db,'published',str(locked or published).lower());st.success('Settings saved.');st.rerun()
                 except ValueError as exc:st.error(f'Invalid deadline: {exc}')
-            if es:st.warning('Entries already exist. Do not change lines or markets after people submit picks.')
+            if es:st.warning('Entries already exist. Only correct a genuine data-entry mistake and give all existing entrants a chance to resubmit.')
             for g in gs:
                 with st.expander(f'{ "Christmas Eve" if g["slot"]==4 else "Christmas Day game "+str(g["slot"])} — {g["away"] or "TBD"} @ {g["home"] or "TBD"}',expanded=True):
                     if g['kickoff']:
@@ -827,6 +941,8 @@ def app():
                             else:
                                 db.execute('UPDATE games SET spread_home=?,total_line=? WHERE slot=?',(spread,total,g['slot']))
                                 st.success('Lines saved.');st.rerun()
+            if locked:
+                render_line_correction_admin(db,ms)
             if st.button('🔄 Refresh ESPN schedule and scores',type='primary'):
                 try:
                     sync_espn(db);st.rerun()
