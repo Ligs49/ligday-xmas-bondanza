@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="Ligday Xmas Bondanza", page_icon="🎄", layout="wide")
+st.set_page_config(page_title="Ligday Xmas Bonanza", page_icon="🎄", layout="wide")
 TZ = ZoneInfo("America/Los_Angeles")
 GAME_DATE = "2026-12-25"
 EARLY_DATE = "2026-12-24"
@@ -37,7 +37,12 @@ class DB:
             import psycopg
             self.conn = psycopg.connect(DB_URL, autocommit=True)
         else:
-            self.conn = sqlite3.connect("xmas_bondanza.sqlite3", check_same_thread=False)
+            # Preserve data if the previous release was already deployed.
+            db_path = Path("xmas_bonanza.sqlite3")
+            legacy_path = Path("xmas_bondanza.sqlite3")
+            if legacy_path.exists():
+                db_path = legacy_path
+            self.conn = sqlite3.connect(str(db_path), check_same_thread=False)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute("PRAGMA foreign_keys=ON")
 
@@ -299,7 +304,7 @@ def selections_pdf(gs, es, ms):
     from reportlab.pdfbase.pdfmetrics import stringWidth
     buf = BytesIO()
     c = canvas.Canvas(buf, pagesize=letter)
-    c.setTitle("Ligday Xmas Bondanza - Everyone's Selections")
+    c.setTitle("Ligday Xmas Bonanza - Everyone's Selections")
     board = scoreboard(gs, es, ms)
     entries = {e['name']: e for e in es}
     final = all(g['status'] == 'final' for g in gs)
@@ -353,7 +358,7 @@ def selections_pdf(gs, es, ms):
     prepared = layout(size)
     def heading():
         c.setFillColor(colors.HexColor('#17324D')); c.setFont('Helvetica-Bold',17)
-        c.drawString(24,760,'Ligday Xmas Bondanza | Selections')
+        c.drawString(24,760,'Ligday Xmas Bonanza | Selections')
         c.setFont('Helvetica',9); c.setFillColor(colors.black)
         c.drawString(24,744,datetime.now(TZ).strftime('Printed %b %d, %Y %I:%M %p Pacific') + (' | FINAL' if final else ' | Current standings'))
         c.drawString(24,730,'Lock 3 | Parlay legs 1 each + 5 bonus | Other 1 | Maximum 12 | Tie: last game total')
@@ -597,7 +602,7 @@ def app():
         except Exception as exc: st.warning(f'Automatic ESPN schedule loading failed: {exc}. Use Refresh ESPN in Admin to retry.')
         gs=games(db)
     ms=markets(gs)
-    st.title('🎄 Ligday Xmas Bondanza')
+    st.title('🎄 Ligday Xmas Bonanza')
     st.caption('Christmas Football Pool • December 24–25, 2026 • All Times Pacific, Cause West Coast Rules')
     sayings, photos = st.columns([1, 2], gap="medium")
     with sayings:
@@ -887,7 +892,7 @@ def app():
             st.subheader('Backup & Restore')
             if revealed:
                 backup={'version':2,'pool':POOL_ID,'settings':db.rows('SELECT * FROM settings'),'games':games(db),'entries':db.rows('SELECT * FROM entries')}
-                st.download_button('Export full backup',json.dumps(backup,indent=2),file_name='xmas_bondanza_backup.json',mime='application/json')
+                st.download_button('Export full backup',json.dumps(backup,indent=2),file_name='xmas_bonanza_backup.json',mime='application/json')
             else:
                 st.info('Full backup becomes available after picks are published, so private picks cannot be read from an export.')
             uploaded=st.file_uploader('Restore backup JSON',type=['json'])
@@ -909,7 +914,7 @@ def app():
         else:
             try:
                 pdf = selections_pdf(gs, es, ms)
-                st.download_button("Print Everyone's Selections (PDF)", data=pdf, file_name='Xmas_Bondanza_Selections.pdf', mime='application/pdf', key='print_selections')
+                st.download_button("Print Everyone's Selections (PDF)", data=pdf, file_name='Xmas_Bonanza_Selections.pdf', mime='application/pdf', key='print_selections')
             except ImportError:
                 st.error('PDF generation requires reportlab in requirements.txt.')
 
