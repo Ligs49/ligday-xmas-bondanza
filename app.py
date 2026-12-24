@@ -114,17 +114,18 @@ def render_poll(db, post_id, options):
 
 PHOTO_REACTIONS = ("👍", "👎", "❤️", "😂", "😮", "😢", "😡", "🔥", "🍻", "Can't beat fun", "Zero retard", "Half retard", "Full retard")
 
-def render_photo_reactions(db, item, kind):
+def render_photo_reactions(db, item, kind, photo):
     import hashlib
-    photo_id = kind + ':' + item['id'] + ':' + hashlib.sha256(item['photo'].encode()).hexdigest()
+    digest=hashlib.sha256(photo.encode()).hexdigest()
+    photo_id = kind + ':' + item['id'] + ':' + digest
     if 'photo_reactor' not in st.session_state:
         st.session_state['photo_reactor'] = uuid.uuid4().hex
     reactor = st.session_state['photo_reactor']
     votes = db.rows('SELECT reaction, reactor FROM photo_reactions WHERE photo_id=?', (photo_id,))
     left, right = st.columns([3, 2])
     with left:
-        st.image(base64.b64decode(item['photo']), width=400)
-    with right, st.container(key="photo_reaction_" + item['id']):
+        st.image(base64.b64decode(photo), width=400)
+    with right, st.container(key="photo_reaction_" + kind + "_" + item['id'] + "_" + digest):
         st.markdown("<style>[class*=st-key-photo_reaction_] button {border-radius: 999px;} [class*=st-key-photo_reaction_] button:hover {transform: scale(1.04);}</style>", unsafe_allow_html=True)
         st.caption('React to photo — click a bubble to add or remove your reaction.')
         for start in range(0, len(PHOTO_REACTIONS), 3):
@@ -137,7 +138,7 @@ def render_photo_reactions(db, item, kind):
                     if st.button(f'{reaction} {count}', key=f'react_{photo_id}_{start+i}', type='primary' if active else 'secondary', help=f'React: {reaction}'):
                         table = 'comments' if kind == 'post' else 'comment_replies'
                         current = db.rows(f'SELECT photo FROM {table} WHERE id=?', (item['id'],))
-                        if current and current[0]['photo'] == item['photo']:
+                        if current and photo in media_items(current[0]['photo']):
                             if active:
                                 db.execute('DELETE FROM photo_reactions WHERE photo_id=? AND reactor=? AND reaction=?', (photo_id, reactor, reaction))
                             else:
@@ -147,6 +148,31 @@ def render_photo_reactions(db, item, kind):
 VIDEO_TYPES = ['mp4','mov','avi','mkv','webm','m4v']
 MEDIA_TYPES = ['jpg','jpeg','png','webp'] + VIDEO_TYPES
 VIDEO_PREFIX = 'video/mp4:'
+MEDIA_GROUP_PREFIX = 'media/v1:'
+MAX_MEDIA_FILES = 5
+MAX_MEDIA_BYTES = 200 * 1024 * 1024
+
+
+def media_items(stored):
+    # Legacy images and videos use their original string unchanged. Albums
+    # are a tagged JSON list in that same database field; no schema migration.
+    if not stored:
+        return []
+    if stored.startswith(MEDIA_GROUP_PREFIX):
+        items=json.loads(stored[len(MEDIA_GROUP_PREFIX):])
+        if not isinstance(items,list) or not items or any(not isinstance(x,str) or not x for x in items):
+            raise ValueError('Invalid photo album.')
+        return list(dict.fromkeys(items))
+    return [stored]
+
+
+def pack_media(items):
+    items=list(dict.fromkeys(items))
+    if not items:
+        return ''
+    if len(items)==1:
+        return items[0]
+    return MEDIA_GROUP_PREFIX + json.dumps(items,separators=(',',':'))
 
 def prepare_video(upload):
     import subprocess, tempfile
@@ -168,30 +194,57 @@ def prepare_video(upload):
             raise ValueError('Converted video is too large. Try a shorter clip.')
         return VIDEO_PREFIX + base64.b64encode(target.read_bytes()).decode('ascii')
 
-def render_comment_media(db, item, kind):
-    if item['photo'].startswith(VIDEO_PREFIX):
-        st.video(base64.b64decode(item['photo'][len(VIDEO_PREFIX):]), format='video/mp4')
-    else:
-        render_photo_reactions(db, item, kind)
+def render_comment_media(db, item, kind, with_reactions=True):
+    try:
+        items=media_items(item['photo'])
+    except (ValueError, TypeError):
+        st.warning('This media attachment could not be opened.')
+        return
+    for photo in items:
+        try:
+            if photo.startswith(VIDEO_PREFIX):
+                st.video(base64.b64decode(photo[len(VIDEO_PREFIX):]), format='video/mp4')
+            elif with_reactions:
+                render_photo_reactions(db,item,kind,photo)
+            else:
+                st.image(base64.b64decode(photo),width=400)
+        except (ValueError, TypeError):
+            st.warning('One media attachment could not be opened.')
 
-def prepare_comment(author, message, upload):
-    if not author.strip() or not (message.strip() or upload):
+
+def prepare_photo(upload):
+    from PIL import Image, ImageOps
+    with Image.open(io.BytesIO(upload.getvalue())) as im:
+        if im.width*im.height > 50000000:
+            raise ValueError('Photo resolution is too large. Please resize it below 50 megapixels.')
+        im=ImageOps.exif_transpose(im).convert('RGB')
+        im.thumbnail((1200,1200))
+        buf=io.BytesIO()
+        im.save(buf,format='JPEG',quality=85)
+        return base64.b64encode(buf.getvalue()).decode('ascii')
+
+
+def prepare_comment(author, message, uploads):
+    # Accept legacy single-file callers as well as the multi-file uploader.
+    files=list(uploads) if isinstance(uploads,(list,tuple)) else ([uploads] if uploads is not None else [])
+    if not author.strip() or not (message.strip() or files):
         raise ValueError('Enter your name and a comment, photo or video.')
-    photo=''
-    if upload is not None:
-        if upload.name.rsplit('.',1)[-1].lower() in VIDEO_TYPES:
-            return prepare_video(upload)
-        from PIL import Image, ImageOps
-        if upload.size > 10*1024*1024:
-            raise ValueError('Photo must be 10 MB or smaller.')
-        with Image.open(io.BytesIO(upload.getvalue())) as im:
-            if im.width*im.height > 25000000:
-                raise ValueError('Photo resolution is too large.')
-            im=ImageOps.exif_transpose(im).convert('RGB')
-            im.thumbnail((1200,1200))
-            buf=io.BytesIO();im.save(buf,format='JPEG',quality=85)
-            photo=base64.b64encode(buf.getvalue()).decode('ascii')
-    return photo
+    if len(files)>MAX_MEDIA_FILES:
+        raise ValueError('Upload no more than five attachments per post or reply.')
+    if sum(f.size for f in files)>MAX_MEDIA_BYTES:
+        raise ValueError('Combined uploads must be 200 MB or smaller.')
+    extensions=[f.name.rsplit('.',1)[-1].lower() for f in files]
+    if any(ext not in MEDIA_TYPES for ext in extensions):
+        raise ValueError('Unsupported attachment type.')
+    videos=sum(ext in VIDEO_TYPES for ext in extensions)
+    if videos>1:
+        raise ValueError('Only one video is allowed per post or reply.')
+    if any(f.size>30*1024*1024 for f,ext in zip(files,extensions) if ext in VIDEO_TYPES):
+        raise ValueError('Video must be 30 MB or smaller.')
+    media=[]
+    for upload,ext in zip(files,extensions):
+        media.append(prepare_video(upload) if ext in VIDEO_TYPES else prepare_photo(upload))
+    return pack_media(media)
 
 
 def init(db):
@@ -660,7 +713,7 @@ def import_chat(db, backup):
                             raise ValueError('Invalid photo reaction identifier.')
                         parent_table='comments' if parts[0]=='post' else 'comment_replies'
                         media=db.rows('SELECT photo FROM '+parent_table+' WHERE id=?',(parts[1],))
-                        if not media or not media[0]['photo'] or hashlib.sha256(media[0]['photo'].encode()).hexdigest()!=parts[2]:
+                        if not media or not any(hashlib.sha256(blob.encode()).hexdigest()==parts[2] for blob in media_items(media[0]['photo']) if not blob.startswith(VIDEO_PREFIX)):
                             stale+=1
                             continue
                     cur.execute(q,tuple(row[c] for c in columns))
@@ -987,21 +1040,18 @@ def app():
                 post=next(p for p in posts if p['id']==selected)
                 is_poll=bool(db.rows('SELECT post_id FROM comment_polls WHERE post_id=?',(selected,)))
                 if post['photo']:
-                    if post['photo'].startswith(VIDEO_PREFIX):
-                        st.video(base64.b64decode(post['photo'][len(VIDEO_PREFIX):]),format='video/mp4')
-                    else:
-                        st.image(base64.b64decode(post['photo']),width=400)
+                    render_comment_media(db,post,'post',with_reactions=False)
                 with st.form('admin_edit_'+selected):
                     message=st.text_area('Edit comment text',value=post['message'],max_chars=2000,disabled=is_poll)
                     if is_poll:st.caption('Poll question and voting options are preserved to protect existing votes.')
-                    replacement=st.file_uploader('Upload replacement photo or video',type=MEDIA_TYPES)
-                    remove=st.checkbox('Remove existing photo or video')
+                    replacement=st.file_uploader('Replace attachments (up to 5, 200 MB combined)',type=MEDIA_TYPES,accept_multiple_files=True)
+                    remove=st.checkbox('Remove all existing photos or video')
                     save=st.form_submit_button('Save changes')
                 if save:
                     try:
-                        if remove and replacement is not None:raise ValueError('Choose either removal or replacement, not both.')
+                        if remove and replacement:raise ValueError('Choose either removal or replacement, not both.')
                         photo=post['photo']
-                        if replacement is not None:photo=prepare_comment(post['name'],message,replacement)
+                        if replacement:photo=prepare_comment(post['name'],message,replacement)
                         elif remove:photo=''
                         if not (message.strip() or photo):raise ValueError('A post must contain text, a photo or a video.')
                         db.execute('UPDATE comments SET message=?,photo=? WHERE id=?',(message.strip(),photo,selected))
@@ -1067,7 +1117,7 @@ def app():
 
     with tabs[6]:
         st.subheader('💬 Talk Shit & Formally Press Someone Due to Overconfidence (AKA Fast Jimma)-Comments')
-        st.caption('Post a little friendly trash talk or share a photo or video. Photos: 10 MB max; videos: 30 MB max. All posts are public. Times are Pacific.')
+        st.caption('Post friendly trash talk or share up to five attachments per post or reply (200 MB combined). One video max, up to 30 MB. All posts are public. Times are Pacific.')
         generation=st.session_state.get('comment_composer_generation',0)
         if st.session_state.pop('comment_post_success',False):
             st.success('Comment posted successfully.')
@@ -1082,7 +1132,7 @@ def app():
                     st.caption('Use the Talk shit field above for your poll question. Enter at least two possible answers below.')
                     option_count=st.number_input('Number of possible answers',min_value=2,max_value=20,value=2,step=1,key=f'poll_option_count_{generation}')
                     options=[st.text_input(f'Voting option {i+1}',max_chars=150,key=f'composer_option_{generation}_{i}').strip() for i in range(option_count)]
-            upload=st.file_uploader('Upload a photo or video (optional)',type=MEDIA_TYPES,key=f'comment_photo_{generation}')
+            upload=st.file_uploader('Upload up to 5 photos (200 MB combined; optional)',type=MEDIA_TYPES,accept_multiple_files=True,key=f'comment_photo_{generation}',help='You may include one video (30 MB max) as one of your five attachments.')
             posted=st.button('Post',key='submit_comment')
         if posted:
             try:
@@ -1121,7 +1171,7 @@ def app():
                     with st.form('reply_'+post['id'],clear_on_submit=True):
                         reply_author=st.text_input('Your name',max_chars=60)
                         reply_message=st.text_area('Your reply',max_chars=2000)
-                        reply_upload=st.file_uploader('Upload a reply photo or video (optional)',type=MEDIA_TYPES,key='reply_photo_'+post['id'])
+                        reply_upload=st.file_uploader('Upload up to 5 reply photos (200 MB combined; optional)',type=MEDIA_TYPES,accept_multiple_files=True,key='reply_photo_'+post['id'],help='You may include one video (30 MB max) as one of your five attachments.')
                         reply_posted=st.form_submit_button('Post Reply')
                     if reply_posted:
                         try:
