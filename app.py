@@ -769,10 +769,14 @@ def app():
         st.markdown("Who wants another Crazy Larry?")
         st.markdown("Can't beat fun!")
     with photos:
-        photo_cols = st.columns(3, gap="small")
+        # Four numbered header photos next to app.py in the GitHub repository.
+        # Match JPG/JPEG extensions regardless of capitalization.
+        photo_root = Path(__file__).resolve().parent
+        photo_files = {p.name.casefold(): p for p in photo_root.iterdir() if p.is_file()}
+        photo_cols = st.columns(4, gap="small")
         for i, col in enumerate(photo_cols, 1):
-            photo = Path(__file__).resolve().parent / f"photo{i}.jpeg"
-            if photo.is_file():
+            photo = photo_files.get(f"{i}.jpg") or photo_files.get(f"{i}.jpeg")
+            if photo is not None:
                 col.image(str(photo), use_container_width=True)
     st.warning('RULES: Submit all five picks and your tiebreaker together. If any pick includes the Christmas Eve game, your entire entry must be submitted before Thursday, December 24 at 5:15 PM Pacific. Otherwise, submit by the posted Christmas Day deadline (no later than Friday, December 25 at 9 AM Pacific). Submitted picks cannot be edited directly. Contact the administrator for removal and resubmission before your applicable deadline. Only Christmas Eve picks are revealed at Christmas Eve kickoff; Christmas Day picks remain hidden until publication.')
     render_line_correction_notices(db)
