@@ -11,7 +11,6 @@ GAME_DATE = "2026-12-25"
 EARLY_DATE = "2026-12-24"
 LATE_DEADLINE = datetime(2026, 12, 25, 9, 0, tzinfo=TZ)
 EARLY_DEADLINE = datetime(2026, 12, 24, 17, 15, tzinfo=TZ)
-ADMIN_LATE_CUTOFF = datetime(2026, 12, 25, 10, 0, tzinfo=TZ)
 ADMIN_LATE_LIMIT = 2
 POOL_ID = "ligday-xmas-2026"
 EXPECTED = {
@@ -573,13 +572,11 @@ def admin_late_options(db):
         return {},'Invalid entry deadline.'
     if now.date().isoformat()!=GAME_DATE or now<deadline:
         return {},'Available only after the Christmas Day entry deadline.'
-    if now>=ADMIN_LATE_CUTOFF:
-        return {},'Late entries closed at 10:00 AM Pacific on Christmas Day.'
     day_games=[g for g in games(db) if g['slot'] in (1,2,3)]
     if len(day_games)!=3 or any(not g['espn_id'] or not g['kickoff'] or g['total_line'] is None or g['total_line']<=0 for g in day_games):
         return {},'Christmas Day schedule and betting lines must be complete.'
-    if any(started(g) for g in day_games):
-        return {},'Late entries are closed because a Christmas Day game has started.'
+    # Explicit administrator exception: Christmas Day markets remain eligible
+    # even after kickoff or a final result. Public entry rules are unchanged.
     eligible=markets(day_games)
     if len(eligible)!=6:
         return {},'All six Christmas Day markets must be configured.'
@@ -613,7 +610,7 @@ def save_admin_late_entry(db, admin, name, picks, tiebreak, confirmed):
                 raise ValueError('Select five different Christmas Day markets and a valid pick for each.')
             if db.rows('SELECT name FROM entries WHERE lower(name)=lower(?)',(clean,)):
                 raise ValueError('This participant already has an entry. Existing entries cannot be replaced.')
-            # Recheck the cutoff immediately before writing.
+            # Recheck the date, locked lines and remaining exceptions before writing.
             _,reason=admin_late_options(db)
             if reason:
                 raise ValueError(reason)
@@ -641,10 +638,12 @@ def render_admin_late_entry(db, admin):
     except (ValueError,TypeError):
         st.error('The late-entry settings could not be verified. Late submissions are disabled.')
         return
-    st.caption(f'{len(log)} of {ADMIN_LATE_LIMIT} exceptions used. Public submissions remain closed. Christmas Day picks only; all five picks must be entered before the first Christmas Day kickoff, and no later than 10:00 AM Pacific.')
+    st.caption(f'{len(log)} of {ADMIN_LATE_LIMIT} exceptions used. Public submissions remain closed. Christmas Day picks only. The administrator can submit these entries even after kickoff, during Christmas Day.')
     if reason:
         st.info(reason)
         return
+    if any(started(g) for g in games(db) if g['slot'] in (1,2,3)):
+        st.warning('A Christmas Day game has already started. This administrator exception can include games in progress or already completed. Confirm the group approves the late entry.')
     if setting(db,'picks_revealed')=='true':
         st.warning('The other picks have already been published. Only use this exception with the pool’s approval; late entries will be public immediately.')
     generation=len(log)
@@ -968,7 +967,7 @@ def app():
             if photo is not None:
                 col.image(str(photo), use_container_width=True)
     st.warning('RULES: Submit all five picks and your tiebreaker together. If any pick includes the Christmas Eve game, your entire entry must be submitted before Thursday, December 24 at 5:15 PM Pacific. Otherwise, submit by the posted Christmas Day deadline (no later than Friday, December 25 at 9 AM Pacific). Submitted picks cannot be edited directly. Contact the administrator for removal and resubmission before your applicable deadline. Only Christmas Eve picks are revealed at Christmas Eve kickoff; Christmas Day picks remain hidden until publication.')
-    st.caption('Administrator exception: up to two authorized late Christmas Day entries may be recorded after the regular deadline but before the first Christmas Day kickoff (no later than 10:00 AM Pacific). These entries are identified on the leaderboard.')
+    st.caption('Administrator exception: up to two authorized late entries may be recorded during Christmas Day after the regular deadline, including after kickoff. These entries are identified on the leaderboard.')
     render_line_correction_notices(db)
     admin_password=secret('ADMIN_PASSWORD')
     with st.sidebar:
