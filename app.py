@@ -348,6 +348,52 @@ def scoreboard(gs, es, ms, hypothetical=None):
     return result
 
 
+TEAM_ABBREVIATIONS = {
+    'Green Bay Packers':'GB', 'Chicago Bears':'CHI',
+    'Buffalo Bills':'BUF', 'Denver Broncos':'DEN',
+    'Los Angeles Rams':'LAR', 'Seattle Seahawks':'SEA',
+    'Houston Texans':'HOU', 'Philadelphia Eagles':'PHI',
+}
+
+
+def compact_pick_label(m, side):
+    g=m['game']
+    if m['kind']=='spread':
+        line=m['line'] if side==g['home'] else -m['line']
+        return f"{TEAM_ABBREVIATIONS.get(side,side)} {line:+g}"
+    away=TEAM_ABBREVIATIONS.get(g['away'],g['away'])
+    home=TEAM_ABBREVIATIONS.get(g['home'],g['home'])
+    return f"{away}-{home} {'O' if side=='Over' else 'U'}{m['line']:g}"
+
+
+def leaderboard_height(row_count):
+    # Enough space for the header and every participant rather than the
+    # dataframe's default ten-row viewport.
+    return min(10000, 42+30*row_count)
+
+
+def render_compact_leaderboard(frame):
+    widths={'Rank':50,'Name':145,'Lock':145,'Parlay 1':145,'Parlay 2':145,
+            'Parlay 3':145,'Other':145,'Bonus':60,'Points':66,
+            'Christmas Eve points':66,'Tiebreak pick':62,'Tiebreak distance':66}
+    labels={'Christmas Eve points':'Points','Tiebreak pick':'TB','Tiebreak distance':'Diff'}
+    help_text={'Christmas Eve points':'Points earned from the Christmas Eve game only',
+               'Tiebreak pick':'Participant’s prediction for the combined Rams–Seahawks final score',
+               'Tiebreak distance':'Absolute difference from the actual combined final score'}
+    config={c:st.column_config.Column(label=labels.get(c,c),width=widths.get(c,100),
+                                      help=help_text.get(c)) for c in frame.columns}
+    def color(v):
+        status=str(v).rsplit(' | ',1)[-1]
+        return 'color: #b91c1c' if status=='X' else 'color: #15803d' if status in ('1','2','3','5') else ''
+    try:
+        styled=frame.style.map(color,subset=[c for c in POSITIONS+['Bonus'] if c in frame.columns])
+    except ImportError:
+        styled=frame  # Formatting is optional; do not block the scoreboard.
+    st.dataframe(styled,hide_index=True,use_container_width=True,
+                 column_config=config,row_height=30,height=leaderboard_height(len(frame)))
+    st.caption('O = Over • U = Under • X = no points • — = pending or not selected')
+
+
 def selections_pdf(gs, es, ms):
     from io import BytesIO
     from reportlab.pdfgen import canvas
@@ -896,7 +942,7 @@ def app():
                     for i,(pos,p) in enumerate(zip(POSITIONS,e['picks'])):
                         if not p['market'].startswith('4:'): continue
                         m=ms[p['market']]; r=outcome(m,p['side']); earned=(3 if i==0 else 1) if r=='W' else 0; points+=earned
-                        row[pos]=f"{p['side']} | {m['label']} | {earned if r=='W' else 'X' if r in ('L','P') else '—'}"
+                        row[pos]=f"{compact_pick_label(m,p['side'])} | {earned if r=='W' else 'X' if r in ('L','P') else '—'}"
                     row['Christmas Eve points']=points
                     if any(p['market'].startswith('4:') for p in e['picks']): partial.append(row)
                 st.subheader('Christmas Eve selections and points')
@@ -904,7 +950,7 @@ def app():
                     import pandas as pd
                     ordered_columns=['Name', *POSITIONS, 'Christmas Eve points']
                     frame=pd.DataFrame(sorted(partial,key=lambda r:-r['Christmas Eve points'])).reindex(columns=ordered_columns).fillna('—')
-                    st.dataframe(frame,hide_index=True,use_container_width=True)
+                    render_compact_leaderboard(frame)
                 else: st.info('No Christmas Eve selections were submitted.')
                 st.caption('Only Christmas Eve selections are shown. Parlay bonus and tiebreakers remain hidden.')
             st.subheader('Participants who have submitted')
@@ -913,7 +959,7 @@ def app():
                 st.rerun()
             if es:
                 names=sorted((e['name'] for e in es),key=str.casefold)
-                st.dataframe([{'Participant':name,'Status':'Submitted'} for name in names],hide_index=True,use_container_width=True)
+                st.dataframe([{'Participant':name,'Status':'Submitted'} for name in names],hide_index=True,use_container_width=True,row_height=30,height=leaderboard_height(len(names)))
             else:
                 st.info('No participants have submitted picks yet.')
             st.caption('Christmas Day selections and tiebreakers remain private until publication.')
@@ -926,17 +972,12 @@ def app():
                 row={'Rank':r['Rank'],'Name':r['Name']}
                 for pos,p in zip(POSITIONS,by_name[r['Name']]['picks']):
                     m=ms[p['market']]; side=p['side']
-                    line=m['line'] if m['kind']=='total' or side==m['game']['home'] else -m['line']
-                    label=f'{side} {line:+g}' if m['kind']=='spread' else f'{m["game"]["away"]} @ {m["game"]["home"]}: {side} {line:g}'
-                    row[pos]=f'{label} | {r[pos]}'
+                    row[pos]=f'{compact_pick_label(m,side)} | {r[pos]}'
                     if pos=='Parlay 3':row['Bonus']=r['Bonus']
                 row.update({'Points':r['Points'],'Tiebreak pick':r['Tiebreak pick'],'Tiebreak distance':r['Tiebreak distance']})
                 rows.append(row)
             import pandas as pd
-            def color(v):
-                status=str(v).rsplit(' | ',1)[-1]
-                return 'color: #b91c1c' if status=='X' else 'color: #15803d' if status in ('1','2','3','5') else ''
-            st.dataframe(pd.DataFrame(rows).style.map(color,subset=POSITIONS+['Bonus']),hide_index=True,use_container_width=True)
+            render_compact_leaderboard(pd.DataFrame(rows))
             st.caption('Parlay: one point per correct leg plus five bonus points for all three (eight total).')
     with tabs[2]:
         st.subheader('What-If: projected standings')
