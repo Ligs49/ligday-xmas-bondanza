@@ -11,6 +11,8 @@ GAME_DATE = "2026-12-25"
 EARLY_DATE = "2026-12-24"
 LATE_DEADLINE = datetime(2026, 12, 25, 9, 0, tzinfo=TZ)
 EARLY_DEADLINE = datetime(2026, 12, 24, 17, 15, tzinfo=TZ)
+ADMIN_LATE_CUTOFF = datetime(2026, 12, 25, 10, 0, tzinfo=TZ)
+ADMIN_LATE_LIMIT = 2
 POOL_ID = "ligday-xmas-2026"
 EXPECTED = {
     4: ("Houston Texans", "Philadelphia Eagles"),
@@ -551,6 +553,143 @@ def is_open(db):
     except: return False
 
 
+
+def admin_late_log(db):
+    raw=setting(db,'admin_late_entries')
+    log=json.loads(raw) if raw else []
+    if not isinstance(log,list) or any(not isinstance(e,dict) or not isinstance(e.get('name'),str) or not isinstance(e.get('at'),str) for e in log):
+        raise ValueError('Late-entry audit log is invalid. No late entries can be accepted.')
+    return log
+
+
+def admin_late_options(db):
+    # Keep public deadlines and publication unchanged. No Christmas Eve wagers.
+    now=datetime.now(TZ)
+    if setting(db,'published')!='true':
+        return {},'Betting lines must already be locked.'
+    try:
+        deadline=min(datetime.fromisoformat(setting(db,'deadline')).replace(tzinfo=TZ),LATE_DEADLINE)
+    except ValueError:
+        return {},'Invalid entry deadline.'
+    if now.date().isoformat()!=GAME_DATE or now<deadline:
+        return {},'Available only after the Christmas Day entry deadline.'
+    if now>=ADMIN_LATE_CUTOFF:
+        return {},'Late entries closed at 10:00 AM Pacific on Christmas Day.'
+    day_games=[g for g in games(db) if g['slot'] in (1,2,3)]
+    if len(day_games)!=3 or any(not g['espn_id'] or not g['kickoff'] or g['total_line'] is None or g['total_line']<=0 for g in day_games):
+        return {},'Christmas Day schedule and betting lines must be complete.'
+    if any(started(g) for g in day_games):
+        return {},'Late entries are closed because a Christmas Day game has started.'
+    eligible=markets(day_games)
+    if len(eligible)!=6:
+        return {},'All six Christmas Day markets must be configured.'
+    if len(admin_late_log(db))>=ADMIN_LATE_LIMIT:
+        return {},'Both administrator late-entry exceptions have been used.'
+    return eligible,''
+
+
+def save_admin_late_entry(db, admin, name, picks, tiebreak, confirmed):
+    if not admin:
+        raise ValueError('Administrator access required.')
+    if not confirmed:
+        raise ValueError('Confirm the late-entry exception before submitting.')
+    clean=name.strip()
+    if not clean or len(clean)>60:
+        raise ValueError('Enter a participant name (up to 60 characters).')
+    if type(tiebreak) is not int or not 0<=tiebreak<=200:
+        raise ValueError('Enter a valid tiebreaker from 0 to 200.')
+    # Serialize concurrent late submissions and save entry + audit together.
+    with (db.conn.transaction() if db.pg else db.conn):
+        cur=db.conn.cursor()
+        try:
+            if db.pg:
+                cur.execute('LOCK TABLE settings, games, entries IN SHARE ROW EXCLUSIVE MODE')
+            else:
+                cur.execute('BEGIN IMMEDIATE')
+            eligible,reason=admin_late_options(db)
+            if reason:
+                raise ValueError(reason)
+            if len(picks)!=5 or len({p.get('market') for p in picks})!=5 or any(p.get('market') not in eligible or p.get('side') not in eligible[p['market']]['sides'] for p in picks):
+                raise ValueError('Select five different Christmas Day markets and a valid pick for each.')
+            if db.rows('SELECT name FROM entries WHERE lower(name)=lower(?)',(clean,)):
+                raise ValueError('This participant already has an entry. Existing entries cannot be replaced.')
+            # Recheck the cutoff immediately before writing.
+            _,reason=admin_late_options(db)
+            if reason:
+                raise ValueError(reason)
+            log=admin_late_log(db)
+            stamp=datetime.now(timezone.utc).isoformat()
+            q='INSERT INTO entries(name,picks,tiebreak,created_at) VALUES(?,?,?,?)'
+            cur.execute(q.replace('?', '%s') if db.pg else q,(clean,json.dumps(picks),tiebreak,stamp))
+            log.append({'name':clean,'at':stamp})
+            q='INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value'
+            cur.execute(q.replace('?', '%s') if db.pg else q,('admin_late_entries',json.dumps(log)))
+        finally:
+            cur.close()
+
+
+def render_admin_late_entry(db, admin):
+    if not admin:
+        return
+    st.subheader('Add late participant entry (admin only)')
+    notice=st.session_state.pop('admin_late_notice',None)
+    if notice:
+        st.success(notice)
+    try:
+        log=admin_late_log(db)
+        eligible,reason=admin_late_options(db)
+    except (ValueError,TypeError):
+        st.error('The late-entry settings could not be verified. Late submissions are disabled.')
+        return
+    st.caption(f'{len(log)} of {ADMIN_LATE_LIMIT} exceptions used. Public submissions remain closed. Christmas Day picks only; all five picks must be entered before the first Christmas Day kickoff, and no later than 10:00 AM Pacific.')
+    if reason:
+        st.info(reason)
+        return
+    if setting(db,'picks_revealed')=='true':
+        st.warning('The other picks have already been published. Only use this exception with the pool’s approval; late entries will be public immediately.')
+    generation=len(log)
+    name=st.text_input('Late participant name',max_chars=60,key=f'late_name_{generation}')
+    used=set()
+    picks=[]
+    for i,pos in enumerate(POSITIONS):
+        st.markdown(f'**{pos}**')
+        wager_col,pick_col=st.columns([4,1.5],gap='small')
+        with wager_col:
+            mk=st.selectbox('Wager',['']+[k for k in eligible if k not in used],format_func=lambda k:eligible[k]['label'] if k else '— Blank —',key=f'late_market_{generation}_{i}')
+            if mk:
+                st.caption(eligible[mk]['label'])
+                used.add(mk)
+        with pick_col:
+            side=st.selectbox('Pick',['']+eligible[mk]['sides'] if mk else [''],key=f'late_side_{generation}_{i}_{mk}')
+        picks.append({'market':mk,'side':side})
+    tb=st.number_input('Tiebreak — combined final score of Rams @ Seahawks',min_value=0,max_value=200,value=45,step=1,key=f'late_tb_{generation}')
+    confirmed=st.checkbox('I confirm the group has authorized this exception and I am entering the participant’s own selections.',key=f'late_confirm_{generation}')
+    if st.button('Submit late participant entry',type='primary',disabled=not confirmed,key=f'late_submit_{generation}'):
+        try:
+            save_admin_late_entry(db,admin,name,picks,int(tb),confirmed)
+            st.session_state['admin_late_notice']=f'Late entry saved for {name.strip()}.'
+            st.rerun()
+        except ValueError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error('The late entry could not be saved. Refresh and check the participant list before retrying.')
+
+
+def render_admin_late_notices(db):
+    try:
+        log=admin_late_log(db)
+    except (ValueError,TypeError):
+        return
+    if log:
+        st.caption('Administrator-approved late entries (actual submission times):')
+        for entry in log:
+            try:
+                stamp=datetime.fromisoformat(entry['at']).astimezone(TZ).strftime('%b %d, %I:%M:%S %p Pacific')
+            except ValueError:
+                stamp=entry['at']
+            st.text(f"{entry['name']} — {stamp}")
+
+
 def entry_can_be_deleted(db, entry):
     if not is_open(db) or datetime.now(TZ)>=LATE_DEADLINE:
         return False
@@ -677,6 +816,10 @@ def restore_backup(db,b):
         name=e['name'].strip().lower(); picks=json.loads(e['picks'])
         if not name or name in names or len(picks)!=5 or len({p['market'] for p in picks})!=5 or any(p['market'] not in ms or p['side'] not in ms[p['market']]['sides'] for p in picks) or not isinstance(e['tiebreak'],int) or not 0<=e['tiebreak']<=200:raise ValueError('Invalid entry')
         names.add(name)
+    existing_late=admin_late_log(db)
+    restored_late=json.loads(settings.get('admin_late_entries','[]'))
+    if not isinstance(restored_late,list) or len(restored_late)>ADMIN_LATE_LIMIT or any(event not in restored_late for event in existing_late) or any(not isinstance(event,dict) or not isinstance(event.get('name'),str) or not isinstance(event.get('at'),str) or event['name'].strip().lower() not in names for event in restored_late):
+        raise ValueError('Backup cannot remove or invalidate recorded late entries.')
     current=games(db)
     if setting(db,'published')=='true' and any(tuple(g[k] for k in ('espn_id','spread_home','total_line'))!=tuple(h[k] for k in ('espn_id','spread_home','total_line')) for g,h in zip(sorted(current,key=lambda g:g['slot']),sorted(gs,key=lambda g:g['slot']))):raise ValueError('Backup cannot change locked betting lines')
     cols={'settings':['key','value'],'games':['slot','espn_id','away','home','spread_home','total_line','away_score','home_score','status','kickoff'],'entries':['name','picks','tiebreak','created_at']}
@@ -825,6 +968,7 @@ def app():
             if photo is not None:
                 col.image(str(photo), use_container_width=True)
     st.warning('RULES: Submit all five picks and your tiebreaker together. If any pick includes the Christmas Eve game, your entire entry must be submitted before Thursday, December 24 at 5:15 PM Pacific. Otherwise, submit by the posted Christmas Day deadline (no later than Friday, December 25 at 9 AM Pacific). Submitted picks cannot be edited directly. Contact the administrator for removal and resubmission before your applicable deadline. Only Christmas Eve picks are revealed at Christmas Eve kickoff; Christmas Day picks remain hidden until publication.')
+    st.caption('Administrator exception: up to two authorized late Christmas Day entries may be recorded after the regular deadline but before the first Christmas Day kickoff (no later than 10:00 AM Pacific). These entries are identified on the leaderboard.')
     render_line_correction_notices(db)
     admin_password=secret('ADMIN_PASSWORD')
     with st.sidebar:
@@ -932,6 +1076,7 @@ def app():
     es=load_entries(db)
     with tabs[1]:
         st.subheader('Live leaderboard')
+        render_admin_late_notices(db)
         if setting(db,'picks_revealed')!='true':
             st.info('Christmas Day picks and tiebreakers remain hidden until the administrator publishes them.')
             if started(next(g for g in gs if g['slot']==4)) and len(ms)==8:
@@ -1068,9 +1213,11 @@ def app():
                                 st.session_state['entry_deleted_notice']=f'Entry removed for {target}. They may resubmit before the applicable deadline.'
                                 st.rerun()
 
+            render_admin_late_entry(db,admin)
+
             st.subheader('Publish participant picks')
             revealed=setting(db,'picks_revealed')=='true'
-            if revealed:st.success('All picks are published. Submissions are permanently closed.')
+            if revealed:st.success('All picks are published. Public submissions are permanently closed.')
             else:
                 st.write(f'{len(es)} entries received. Christmas Day picks remain hidden, including from the administrator.')
                 if is_open(db): st.warning('Publishing all picks now will close ALL remaining submissions immediately. For Christmas Eve, do not use this button; only the Christmas Eve selections reveal automatically.')
